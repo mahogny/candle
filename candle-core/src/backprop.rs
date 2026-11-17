@@ -16,6 +16,35 @@ fn broadcast_back(arg: &Tensor, node: &Tensor, reduced_dims: &[usize]) -> Result
     }
 }
 
+// Restore only the cells covered by non-overlapping floor-mode pooling.
+// Repeating directly to the original extent incorrectly assigns dropped edges.
+fn expand_pool2d_gradient(
+    grad: &Tensor,
+    kernel: (usize, usize),
+    input_hw: (usize, usize),
+    mask: Option<&Tensor>,
+) -> Result<Tensor> {
+    let covered_h = grad
+        .dim(2)?
+        .checked_mul(kernel.0)
+        .ok_or_else(|| Error::Msg("pool gradient height overflow".into()).bt())?;
+    let covered_w = grad
+        .dim(3)?
+        .checked_mul(kernel.1)
+        .ok_or_else(|| Error::Msg("pool gradient width overflow".into()).bt())?;
+    if covered_h > input_hw.0 || covered_w > input_hw.1 {
+        crate::bail!("pool gradient covered extent exceeds input")
+    }
+    let expanded = grad.upsample_nearest2d(covered_h, covered_w)?;
+    let expanded = match mask {
+        Some(mask) => (expanded * mask)?,
+        None => expanded,
+    };
+    expanded
+        .pad_with_zeros(2, 0, input_hw.0 - covered_h)?
+        .pad_with_zeros(3, 0, input_hw.1 - covered_w)
+}
+
 thread_local! {
     static CANDLE_GRAD_DO_NOT_DETACH: bool = {
         match std::env::var("CANDLE_GRAD_DO_NOT_DETACH") {
@@ -362,9 +391,8 @@ impl Tensor {
                             crate::bail!("backward not supported for avgpool2d if ksize {kernel_size:?} != stride {stride:?}")
                         }
                         let (_n, _c, h, w) = arg.dims4()?;
-                        let grad_arg = grad.upsample_nearest2d(h, w)?;
-                        let grad_arg =
-                            (grad_arg * (1f64 / (kernel_size.0 * kernel_size.1) as f64))?;
+                        let scaled = (grad * (1f64 / (kernel_size.0 * kernel_size.1) as f64))?;
+                        let grad_arg = expand_pool2d_gradient(&scaled, *kernel_size, (h, w), None)?;
                         let sum_grad = grads.or_insert(arg)?;
                         *sum_grad = sum_grad.add(&grad_arg)?;
                     }
@@ -377,14 +405,18 @@ impl Tensor {
                             crate::bail!("backward not supported for maxpool2d if ksize {kernel_size:?} != stride {stride:?}")
                         }
                         let (_n, _c, h, w) = arg.dims4()?;
-                        // For computing the max-pool gradient, we compute a mask where a 1 means
-                        // that the element is the maximum, then we apply this mask to the
-                        // upsampled gradient (taking into account that multiple max may exist so
-                        // we scale the gradient for this case).
-                        let node_upsampled = node.upsample_nearest2d(h, w)?;
-                        let mask = arg.eq(&node_upsampled)?.to_dtype(arg.dtype())?;
-                        let avg = mask.avg_pool2d_with_stride(*kernel_size, *stride)?;
-                        let grad_arg = ((grad * avg)?.upsample_nearest2d(h, w)? * mask)?;
+                        let covered_h = node.dim(2)? * kernel_size.0;
+                        let covered_w = node.dim(3)? * kernel_size.1;
+                        let covered_arg = arg.narrow(2, 0, covered_h)?.narrow(3, 0, covered_w)?;
+                        let node_upsampled = node.upsample_nearest2d(covered_h, covered_w)?;
+                        let mask = covered_arg.eq(&node_upsampled)?.to_dtype(arg.dtype())?;
+                        // Average mask * window area is the number of tied maxima.
+                        // Divide the incoming gradient among them; unique maxima get it all.
+                        let count = (mask.avg_pool2d_with_stride(*kernel_size, *stride)?
+                            * (kernel_size.0 * kernel_size.1) as f64)?;
+                        let shared = (grad / count)?;
+                        let grad_arg =
+                            expand_pool2d_gradient(&shared, *kernel_size, (h, w), Some(&mask))?;
                         let sum_grad = grads.or_insert(arg)?;
                         *sum_grad = sum_grad.add(&grad_arg)?;
                     }
