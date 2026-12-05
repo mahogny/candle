@@ -315,6 +315,30 @@ unsafe fn scale_f32_avx2(acc: &mut [f32], scale: f32) {
     scale_f32_scalar(&mut acc[index..], scale_f32(scale));
 }
 
+/// Runtime CPU feature checks. `is_x86_feature_detected!` does not exist on other
+/// architectures (it is a compile error there, even behind `cfg!`), so the checks
+/// are selected by `#[cfg]` and are simply `false` elsewhere.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn cpu_has_avx2_fma() -> bool {
+    std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")
+}
+#[cfg(not(target_arch = "x86_64"))]
+#[inline]
+fn cpu_has_avx2_fma() -> bool {
+    false
+}
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn cpu_has_avx512f_fma() -> bool {
+    std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("fma")
+}
+#[cfg(not(target_arch = "x86_64"))]
+#[inline]
+fn cpu_has_avx512f_fma() -> bool {
+    false
+}
+
 /// Rescale an online-softmax accumulator with AVX2 when available.  This is
 /// kept separate from the row-wise fallback because the blocked kernel owns
 /// its accumulator tile directly.  AVX-512 is intentionally avoided here:
@@ -363,12 +387,8 @@ fn flash_attn_prefill_f32(
     let value_heads = vshape[2];
     let key_ratio = heads / key_heads;
     let value_ratio = heads / value_heads;
-    let avx2 = cfg!(target_arch = "x86_64")
-        && std::is_x86_feature_detected!("avx2")
-        && std::is_x86_feature_detected!("fma");
-    let avx512 = cfg!(target_arch = "x86_64")
-        && std::is_x86_feature_detected!("avx512f")
-        && std::is_x86_feature_detected!("fma")
+    let avx2 = cpu_has_avx2_fma();
+    let avx512 = cpu_has_avx512f_fma()
         // Skylake-SP can downclock aggressively for AVX-512. Keep an
         // attribution switch so deployments can select the measured winner
         // without changing source; AVX-512 remains the default when present.
@@ -637,9 +657,7 @@ fn flash_attn_prefill_f32_short(
     scale: f32,
 ) -> Result<Tensor> {
     let batch = q_data.len() / qstride[0];
-    let avx2 = cfg!(target_arch = "x86_64")
-        && std::is_x86_feature_detected!("avx2")
-        && std::is_x86_feature_detected!("fma");
+    let avx2 = cpu_has_avx2_fma();
     let mut output = vec![0f32; batch * q_len * heads * dim];
     output
         .par_chunks_mut(dim)
