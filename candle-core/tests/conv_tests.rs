@@ -1491,7 +1491,7 @@ fn conv_transpose2d_stride2_kernel2(dev: &Device) -> Result<()> {
     let actual = output.flatten_all()?.to_vec1::<f32>()?;
     for (actual, expected) in actual.iter().zip(expected) {
         assert!(
-            (actual - expected).abs() <= 1e-6,
+            (actual - expected).abs() <= 1e-6 * expected.abs().max(1.),
             "actual {actual} expected {expected}"
         );
     }

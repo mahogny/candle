@@ -13,6 +13,7 @@ readme = "README.md"
 accelerate-src = { workspace = true, optional = true }
 candle = { workspace = true }
 gemm = { workspace = true }
+candle-kernels = { workspace = true, optional = true, features = ["cutile"] }
 half = { workspace = true }
 thiserror = { workspace = true }
 intel-mkl-src = { workspace = true, optional = true }
@@ -35,6 +36,7 @@ criterion = { workspace = true }
 default = []
 accelerate = ["dep:accelerate-src", "candle/accelerate"]
 cuda = ["candle/cuda"]
+cutile = ["cuda", "candle/cutile", "dep:candle-kernels"]
 cudnn = ["candle/cudnn"]
 mkl = ["dep:intel-mkl-src", "candle/mkl"]
 glibc-vector-math = ["candle/glibc-vector-math"]
