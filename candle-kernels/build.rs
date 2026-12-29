@@ -75,6 +75,30 @@ fn main() -> Result<()> {
     moe_builder.build_lib(out_dir.join("libmoe.a"))?;
     println!("cargo:rustc-link-search={}", out_dir.display());
     println!("cargo:rustc-link-lib=moe");
+    // cudarc loads its libraries at run time, so nothing else provides the path to cudart.
+    for var in [
+        "CUDA_PATH",
+        "CUDA_HOME",
+        "CUDA_ROOT",
+        "CUDA_TOOLKIT_ROOT_DIR",
+    ] {
+        println!("cargo::rerun-if-env-changed={var}");
+    }
+    let cuda_root = [
+        "CUDA_PATH",
+        "CUDA_HOME",
+        "CUDA_ROOT",
+        "CUDA_TOOLKIT_ROOT_DIR",
+    ]
+    .iter()
+    .find_map(env::var_os)
+    .unwrap_or_else(|| "/usr/local/cuda".into());
+    for dir in ["lib64", "lib", "lib/x64"] {
+        let dir = PathBuf::from(&cuda_root).join(dir);
+        if dir.is_dir() {
+            println!("cargo:rustc-link-search=native={}", dir.display());
+        }
+    }
     println!("cargo:rustc-link-lib=dylib=cudart");
     if !is_target_msvc {
         println!("cargo:rustc-link-lib=stdc++");
