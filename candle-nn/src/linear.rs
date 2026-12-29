@@ -255,6 +255,11 @@ impl super::Module for Linear {
         };
         match &self.bias {
             None => Ok(x),
+            // `x` comes straight out of `matmul`, so nothing else sees its storage.
+            Some(bias) if can_add_bias_in_place(&x, bias) => {
+                x.inplace_op2(bias, &AddBiasInPlace)?;
+                Ok(x)
+            }
             Some(bias) => bias_add_last_dim(&x, bias),
         }
     }
@@ -797,8 +802,60 @@ fn can_use_cuda_bias_add_last_dim(xs: &Tensor, bias: &Tensor) -> bool {
             .is_some_and(|&n_cols| bias_layout.shape().elem_count() == n_cols)
 }
 
+fn can_add_bias_in_place(xs: &Tensor, bias: &Tensor) -> bool {
+    xs.device().is_cpu()
+        && xs.dtype() == DType::F32
+        && bias.dtype() == DType::F32
+        && !xs.track_op()
+        && !bias.track_op()
+        && xs.is_contiguous()
+        && bias.is_contiguous()
+        && xs.dims().last() == Some(&bias.elem_count())
+}
+
+/// Adds a bias to every row of a contiguous `f32` CPU tensor, on all threads.
+struct AddBiasInPlace;
+
+impl candle::InplaceOp2 for AddBiasInPlace {
+    fn name(&self) -> &'static str {
+        "add-bias-in-place"
+    }
+
+    fn cpu_fwd(
+        &self,
+        xs: &mut CpuStorage,
+        xs_l: &Layout,
+        bias: &CpuStorage,
+        bias_l: &Layout,
+    ) -> Result<()> {
+        let (CpuStorage::F32(xs), CpuStorage::F32(bias)) = (xs, bias) else {
+            candle::bail!("the bias needs f32 tensors")
+        };
+        let (Some((x0, x1)), Some((b0, b1))) =
+            (xs_l.contiguous_offsets(), bias_l.contiguous_offsets())
+        else {
+            candle::bail!("the bias needs contiguous tensors")
+        };
+        let bias = &bias[b0..b1];
+        if bias.is_empty() {
+            return Ok(());
+        }
+        // Whole rows, in pieces that are worth a task.
+        let piece = 16_384usize.div_ceil(bias.len()) * bias.len();
+        xs[x0..x1].par_chunks_mut(piece).for_each(|rows| {
+            for row in rows.chunks_exact_mut(bias.len()) {
+                for (x, b) in row.iter_mut().zip(bias) {
+                    *x += b;
+                }
+            }
+        });
+        Ok(())
+    }
+}
+
 fn bias_add_last_dim(xs: &Tensor, bias: &Tensor) -> Result<Tensor> {
-    if can_use_cuda_bias_add_last_dim(xs, bias) {
+    // The fused addition has no backward pass.
+    if !xs.track_op() && !bias.track_op() && can_use_cuda_bias_add_last_dim(xs, bias) {
         xs.apply_op2_no_bwd(bias, &BiasAddLastDim)
     } else {
         xs.broadcast_add(bias)
@@ -844,7 +901,7 @@ pub fn linear_b(
 mod tests {
     use super::{bias_add_last_dim, linear_cpu_f32_bias, linear_cpu_f32_bias_impl, Linear};
     use crate::Module;
-    use candle::{Device, Result, Tensor};
+    use candle::{Device, Result, Tensor, Var};
 
     fn assert_close(lhs: &Tensor, rhs: &Tensor, threshold: f32) -> Result<()> {
         let max_diff = (lhs - rhs)?
@@ -968,6 +1025,38 @@ mod tests {
             return Ok(());
         };
         linear_bias_add_matches_broadcast_add_2d(&device)
+    }
+
+    fn linear_has_gradients(device: &Device) -> Result<()> {
+        let weight = Var::randn(0f32, 1., (3, 5), device)?;
+        let bias = Var::randn(0f32, 1., 3, device)?;
+        let xs = Var::randn(0f32, 1., (2, 4, 5), device)?;
+        let layer = Linear::new(weight.as_tensor().clone(), Some(bias.as_tensor().clone()));
+        let grads = layer.forward(&xs)?.sum_all()?.backward()?;
+        let grad = grads.get(&bias).expect("bias gradient");
+        assert_eq!(grad.to_vec1::<f32>()?, [8., 8., 8.]);
+        let expected = xs.sum((0, 1))?.broadcast_as((3, 5))?;
+        assert_close(
+            grads.get(&weight).expect("weight gradient"),
+            &expected,
+            1e-5,
+        )?;
+        assert!(grads.get(&xs).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn linear_has_gradients_cpu() -> Result<()> {
+        linear_has_gradients(&Device::Cpu)
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn linear_has_gradients_cuda() -> Result<()> {
+        let Ok(device) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        linear_has_gradients(&device)
     }
 
     #[test]
