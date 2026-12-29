@@ -294,3 +294,29 @@ test_device!(
 );
 test_device!(squeeze_mm, squeeze_mm_cpu, squeeze_mm_gpu, squeeze_mm_metal);
 test_device!(mm_layout, mm_layout_cpu, mm_layout_gpu, mm_layout_metal);
+
+/// Large enough that the CUDA backend multiplies the matrices of the batch one by one.
+fn large_batched_matmul(device: &Device) -> Result<()> {
+    let (batch, m, n, k) = (3, 2100, 2110, 64);
+    let a = Tensor::randn(0f32, 1., (batch, m, k), &Device::Cpu)?;
+    let b = Tensor::randn(0f32, 1., (batch, n, k), &Device::Cpu)?;
+    let check = |a: &Tensor, b: &Tensor| -> Result<()> {
+        let expected = a.contiguous()?.matmul(&b.contiguous()?)?;
+        let actual = a
+            .to_device(device)?
+            .matmul(&b.t()?.to_device(device)?.t()?)?
+            .to_device(&Device::Cpu)?;
+        let diff = (actual - expected)?.abs()?.flatten_all()?.max(0)?;
+        assert!(diff.to_scalar::<f32>()? < 1e-3);
+        Ok(())
+    };
+    check(&a, &b.t()?)?;
+    // One matrix broadcast over the batch.
+    check(&a, &b.narrow(0, 1, 1)?.t()?.broadcast_as((batch, k, n))?)
+}
+test_device!(
+    large_batched_matmul,
+    large_batched_matmul_cpu,
+    large_batched_matmul_gpu,
+    large_batched_matmul_metal
+);

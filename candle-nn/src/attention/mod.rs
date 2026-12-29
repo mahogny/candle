@@ -1,4 +1,5 @@
 pub mod cpu_flash;
+pub mod cpu_tiled;
 pub mod varlen;
 
 use candle::Tensor;
@@ -8,6 +9,7 @@ pub use cpu_flash::{
     flash_attn, flash_attn_nhsd_f32, flash_attn_nhsd_f32_batched,
     flash_attn_nhsd_f32_decoder_blocked,
 };
+pub use cpu_tiled::tiled_attention_cpu;
 pub use varlen::flash_attn_varlen_unfused;
 
 #[derive(Debug, Clone, Default)]

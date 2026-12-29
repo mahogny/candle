@@ -348,9 +348,10 @@ __device__ void softmax(const T * x, T * dst, const int ncols) {
     }
 }
 
-extern "C" __global__ void softmax_1024_f32(
+// Softmax over long rows, with one block of up to 1024 threads per row.
+extern "C" __global__ void softmax_wide_f32(
     const float *src, float *dst, const int n_cols) {
-    const int row = blockIdx.x;
+    const size_t row = blockIdx.x;
     const int tid = threadIdx.x;
     const int lane_id = tid % WARP_SIZE;
     const int warp_id = tid / WARP_SIZE;
@@ -386,7 +387,7 @@ extern "C" __global__ void softmax_1024_f32(
 
     float sum_val = 0.f;
     for (int col = tid; col < n_cols; col += blockDim.x) {
-        const int i = row * n_cols + col;
+        const size_t i = row * n_cols + col;
         const float val = expg(src[i] - max_val);
         sum_val += val;
         dst[i] = val;
@@ -415,7 +416,7 @@ extern "C" __global__ void softmax_1024_f32(
     const float inv_sum = partial[0];
 
     for (int col = tid; col < n_cols; col += blockDim.x) {
-        const int i = row * n_cols + col;
+        const size_t i = row * n_cols + col;
         dst[i] *= inv_sum;
     }
 }

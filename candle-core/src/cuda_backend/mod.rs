@@ -3123,6 +3123,9 @@ pub fn set_gemm_reduced_precision_bf16(b: bool) {
     MM_BF16_REDUCED_PRECISION.store(b, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// From this many multiplications per matrix, separate calls beat cuBLAS's batched routine.
+const GEMM_UNBATCHED_MIN_WORK: u64 = 2048 * 2048 * 64;
+
 unsafe fn gemm_strided_batched_f32(
     cublas: &cudarc::cublas::CudaBlas,
     cfg: StridedBatchedConfig<f32>,
@@ -3134,7 +3137,34 @@ unsafe fn gemm_strided_batched_f32(
     use cudarc::driver::DevicePtrMut;
 
     if !gemm_reduced_precision_f32() {
-        return cublas.gemm_strided_batched(cfg, a, b, c);
+        let gemm = cfg.gemm;
+        let work = gemm.m as u64 * gemm.n as u64 * gemm.k as u64;
+        if cfg.batch_size == 1 || work < GEMM_UNBATCHED_MIN_WORK {
+            return cublas.gemm_strided_batched(cfg, a, b, c);
+        }
+        let stream = c.stream().clone();
+        let (a, _guard_a) = a.device_ptr(&stream);
+        let (b, _guard_b) = b.device_ptr(&stream);
+        let (c, _guard_c) = c.device_ptr_mut(&stream);
+        for i in 0..cfg.batch_size as i64 {
+            cudarc::cublas::result::sgemm(
+                *cublas.handle(),
+                gemm.transa,
+                gemm.transb,
+                gemm.m,
+                gemm.n,
+                gemm.k,
+                &gemm.alpha,
+                (a as *const f32).offset((i * cfg.stride_a) as isize),
+                gemm.lda,
+                (b as *const f32).offset((i * cfg.stride_b) as isize),
+                gemm.ldb,
+                &gemm.beta,
+                (c as *mut f32).offset((i * cfg.stride_c) as isize),
+                gemm.ldc,
+            )?;
+        }
+        return Ok(());
     }
 
     let compute_type = sys::cublasComputeType_t::CUBLAS_COMPUTE_32F_FAST_TF32;

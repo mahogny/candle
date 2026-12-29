@@ -1,4 +1,4 @@
-use candle::{IndexOp, Result, Tensor};
+use candle::{DType, IndexOp, Result, Tensor};
 use candle_nn::{layer_norm, LayerNorm, Module, VarBuilder};
 use std::time::Instant;
 
@@ -355,13 +355,13 @@ impl Attention {
         })
     }
 
-    fn add_decomposed_rel_pos(
+    /// Relative position scores `(rel_h, rel_w)`, `[b, q_h, q_w, k_h]` and `[b, q_h, q_w, k_w]`.
+    fn rel_pos_scores(
         &self,
-        attn: Tensor,
         q: &Tensor,
         (q_h, q_w): (usize, usize),
         (k_h, k_w): (usize, usize),
-    ) -> Result<Tensor> {
+    ) -> Result<Option<(Tensor, Tensor)>> {
         match &self.rel_pos_hw {
             Some((rel_pos_h, rel_pos_w)) => {
                 let (idx_h, idx_w) = match &self.rel_pos_idx {
@@ -386,6 +386,22 @@ impl Attention {
                     .matmul(&r_w.broadcast_left(b)?.t()?.contiguous()?)? // bwhc,bwck -> bwhk
                     .transpose(1, 2)?
                     .contiguous()?;
+                Ok(Some((rel_h, rel_w)))
+            }
+            None => Ok(None),
+        }
+    }
+
+    fn add_decomposed_rel_pos(
+        &self,
+        attn: Tensor,
+        q: &Tensor,
+        (q_h, q_w): (usize, usize),
+        (k_h, k_w): (usize, usize),
+    ) -> Result<Tensor> {
+        match self.rel_pos_scores(q, (q_h, q_w), (k_h, k_w))? {
+            Some((rel_h, rel_w)) => {
+                let b = q.dim(0)?;
                 if attn.device().is_cpu() {
                     let op = Add3(b, q_h, q_w, k_h, k_w);
                     attn.apply_op3_no_bwd(&rel_h, &rel_w, &op)
@@ -445,6 +461,31 @@ impl Attention {
         self.forward_impl(xs, Some(timing))
     }
 
+    /// The CPU computes scores, softmax and output together in cache-sized tiles.
+    fn tiled_attention(
+        &self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        (h, w): (usize, usize),
+    ) -> Result<Tensor> {
+        let rel_pos = match self.rel_pos_scores(q, (h, w), (h, w))? {
+            Some((rel_h, rel_w)) => Some((rel_h.flatten(1, 2)?, rel_w.flatten(1, 2)?)),
+            None => None,
+        };
+        let rel_pos = rel_pos.as_ref().map(|(rel_h, rel_w)| (rel_h, rel_w));
+        candle_nn::attention::tiled_attention_cpu(q, k, v, self.scale as f32, rel_pos)
+    }
+
+    /// Merge the heads and apply the output projection.
+    fn project(&self, attn: &Tensor, (b, h, w, c): (usize, usize, usize, usize)) -> Result<Tensor> {
+        let attn = attn
+            .reshape((b, self.num_heads, h * w, c / self.num_heads))?
+            .transpose(1, 2)?
+            .reshape((b, h * w, c))?;
+        self.proj.forward(&attn)?.reshape((b, h, w, c))
+    }
+
     fn forward_impl(
         &self,
         xs: &Tensor,
@@ -480,6 +521,10 @@ impl Attention {
         let q = qkv.i(0)?;
         let k = qkv.i(1)?;
         let v = qkv.i(2)?;
+        if xs.device().is_cpu() && xs.dtype() == DType::F32 && timing.is_none() {
+            let attn = self.tiled_attention(&q, &k, &v, (h, w))?;
+            return self.project(&attn, (b, h, w, c));
+        }
         let t0 = Instant::now();
         let attn = {
             let _enter = self.span_matmul.enter();

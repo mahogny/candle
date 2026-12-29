@@ -1,7 +1,8 @@
 //! Portable vectorized `f32` math for hot CPU kernels.
 //!
 //! The kernels are plain Rust written so that LLVM can vectorize them. On x86-64 they are
-//! compiled a second time with AVX2 and FMA enabled and that version is selected at runtime.
+//! compiled a second time with AVX2 and FMA enabled. LLVM keeps to 256-bit vectors on its own, so
+//! AVX-512 has versions with intrinsics. The best version is selected at runtime.
 
 /// `exp(x)` with a maximum error of about 1 ulp for normal results.
 ///
@@ -115,13 +116,154 @@ fn softmax_impl<const FMA: bool>(xs: &[f32], ys: &mut [f32]) {
         }
     }
     sum += sums.iter().sum::<f32>();
+    let scale = 1. / sum;
     for y in ys {
-        *y /= sum;
+        *y *= scale;
+    }
+}
+
+/// The kernels above with 512-bit vectors; the arithmetic is the same.
+#[cfg(target_arch = "x86_64")]
+mod avx512 {
+    use std::arch::x86_64::*;
+
+    #[inline]
+    #[target_feature(enable = "avx512f")]
+    unsafe fn poly<const N: usize>(x: __m512, first: __m512, coefficients: [f32; N]) -> __m512 {
+        let mut p = first;
+        for c in coefficients {
+            p = _mm512_fmadd_ps(p, x, _mm512_set1_ps(c));
+        }
+        p
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f")]
+    pub(super) unsafe fn exp(x: __m512) -> __m512 {
+        // `min` and `max` return their second operand if one is NaN, so NaN propagates.
+        let clamped = _mm512_min_ps(_mm512_set1_ps(88.8), x);
+        let clamped = _mm512_max_ps(_mm512_set1_ps(-87.4), clamped);
+        let n = _mm512_roundscale_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(
+            _mm512_mul_ps(clamped, _mm512_set1_ps(std::f32::consts::LOG2_E)),
+        );
+        let r = _mm512_fnmadd_ps(n, _mm512_set1_ps(0.693_145_75), clamped);
+        let r = _mm512_fnmadd_ps(n, _mm512_set1_ps(1.428_606_8e-6), r);
+        let p = poly(
+            r,
+            _mm512_set1_ps(1.0 / 5040.0),
+            [
+                1.0 / 720.0,
+                1.0 / 120.0,
+                1.0 / 24.0,
+                1.0 / 6.0,
+                0.5,
+                1.0,
+                1.0,
+            ],
+        );
+        let y = _mm512_scalef_ps(p, n);
+        let tiny = _mm512_cmp_ps_mask::<_CMP_LT_OQ>(x, _mm512_set1_ps(-87.336_54));
+        _mm512_mask_blend_ps(tiny, y, _mm512_setzero_ps())
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f")]
+    pub(super) unsafe fn erf(a: __m512) -> __m512 {
+        let sign_bit = _mm512_set1_epi32(i32::MIN);
+        let sign = _mm512_and_si512(_mm512_castps_si512(a), sign_bit);
+        let with_sign =
+            |x: __m512| _mm512_castsi512_ps(_mm512_or_si512(_mm512_castps_si512(x), sign));
+        let t = _mm512_abs_ps(a);
+        let s = _mm512_mul_ps(a, a);
+        let one = _mm512_set1_ps(1.0);
+
+        let r = _mm512_fmadd_ps(
+            _mm512_set1_ps(-1.728_534_7e-5),
+            t,
+            _mm512_set1_ps(3.831_971_3e-4),
+        );
+        let u = _mm512_fmadd_ps(
+            _mm512_set1_ps(-3.883_964_4e-3),
+            t,
+            _mm512_set1_ps(2.425_462_2e-2),
+        );
+        let r = _mm512_fmadd_ps(r, s, u);
+        let r = poly(t, r, [-1.067_778_8e-1, -6.348_468_7e-1, -1.287_175_1e-1]);
+        let r = _mm512_fnmadd_ps(t, one, _mm512_mul_ps(r, t));
+        let large = with_sign(_mm512_sub_ps(one, exp(r)));
+
+        let r = poly(
+            s,
+            _mm512_set1_ps(-5.967_617e-4),
+            [
+                4.991_194_2e-3,
+                -2.676_813_5e-2,
+                1.128_199_2e-1,
+                -3.761_253_4e-1,
+                1.283_791_7e-1,
+            ],
+        );
+        let small = _mm512_fmadd_ps(r, a, a);
+
+        let is_large = _mm512_cmp_ps_mask::<_CMP_GT_OQ>(t, _mm512_set1_ps(0.927_734_4));
+        let is_one = _mm512_cmp_ps_mask::<_CMP_GT_OQ>(t, _mm512_set1_ps(10.0));
+        let y = _mm512_mask_blend_ps(is_large, small, large);
+        _mm512_mask_blend_ps(is_one, y, with_sign(one))
+    }
+
+    /// Call `f(offset, mask)` for each vector; the last one can be partial.
+    #[inline(always)]
+    fn for_lanes(len: usize, mut f: impl FnMut(usize, __mmask16)) {
+        let full = len / 16 * 16;
+        for i in (0..full).step_by(16) {
+            f(i, 0xffff);
+        }
+        if full < len {
+            f(full, (1 << (len - full)) - 1);
+        }
+    }
+
+    /// `ys` must be at least as long as `xs`.
+    #[target_feature(enable = "avx512f")]
+    pub(super) unsafe fn gelu_erf_f32(xs: &[f32], ys: &mut [f32]) {
+        let (src, dst) = (xs.as_ptr(), ys.as_mut_ptr());
+        for_lanes(xs.len(), |i, mask| {
+            let x = _mm512_maskz_loadu_ps(mask, src.add(i));
+            let scaled = _mm512_mul_ps(x, _mm512_set1_ps(std::f32::consts::FRAC_1_SQRT_2));
+            let y = _mm512_add_ps(erf(scaled), _mm512_set1_ps(1.0));
+            let y = _mm512_mul_ps(_mm512_mul_ps(y, _mm512_set1_ps(0.5)), x);
+            _mm512_mask_storeu_ps(dst.add(i), mask, y);
+        });
+    }
+
+    /// `ys` must be at least as long as `xs`.
+    #[target_feature(enable = "avx512f")]
+    pub(super) unsafe fn softmax_f32(xs: &[f32], ys: &mut [f32]) {
+        let (src, dst) = (xs.as_ptr(), ys.as_mut_ptr());
+        let mut max = _mm512_set1_ps(f32::NEG_INFINITY);
+        for_lanes(xs.len(), |i, mask| {
+            let x = _mm512_maskz_loadu_ps(mask, src.add(i));
+            // This order skips NaN, which the exponential below brings back.
+            max = _mm512_mask_max_ps(max, mask, x, max);
+        });
+        let max = _mm512_set1_ps(_mm512_reduce_max_ps(max));
+        let mut sum = _mm512_setzero_ps();
+        for_lanes(xs.len(), |i, mask| {
+            let x = _mm512_maskz_loadu_ps(mask, src.add(i));
+            let y = exp(_mm512_sub_ps(x, max));
+            sum = _mm512_mask_add_ps(sum, mask, sum, y);
+            _mm512_mask_storeu_ps(dst.add(i), mask, y);
+        });
+        let scale = _mm512_set1_ps(1.0 / _mm512_reduce_add_ps(sum));
+        for_lanes(xs.len(), |i, mask| {
+            let y = _mm512_maskz_loadu_ps(mask, dst.add(i));
+            _mm512_mask_storeu_ps(dst.add(i), mask, _mm512_mul_ps(y, scale));
+        });
     }
 }
 
 macro_rules! dispatch {
-    ($(#[$doc:meta])* $name:ident, $imp:ident, $avx:ident) => {
+    ($(#[$doc:meta])* $name:ident, $imp:ident, $avx:ident, $avx512:ident) => {
         #[cfg(target_arch = "x86_64")]
         #[target_feature(enable = "avx2,fma")]
         unsafe fn $avx(xs: &[f32], ys: &mut [f32]) {
@@ -131,6 +273,11 @@ macro_rules! dispatch {
         $(#[$doc])*
         pub fn $name(xs: &[f32], ys: &mut [f32]) {
             assert_eq!(xs.len(), ys.len());
+            #[cfg(target_arch = "x86_64")]
+            if std::is_x86_feature_detected!("avx512f") {
+                // SAFETY: the required CPU feature was just detected.
+                return unsafe { avx512::$avx512(xs, ys) };
+            }
             #[cfg(target_arch = "x86_64")]
             if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
                 // SAFETY: the required CPU features were just detected.
@@ -146,13 +293,15 @@ dispatch!(
     /// Exact (erf based) GELU of `xs` into `ys`, on the calling thread.
     gelu_erf_f32,
     gelu_erf_impl,
-    gelu_erf_f32_avx2
+    gelu_erf_f32_avx2,
+    gelu_erf_f32
 );
 dispatch!(
     /// Softmax of the single row `xs` into `ys`, on the calling thread.
     softmax_f32,
     softmax_impl,
-    softmax_f32_avx2
+    softmax_f32_avx2,
+    softmax_f32
 );
 
 #[cfg(test)]
@@ -199,6 +348,44 @@ mod tests {
                 "{x} {} {e}",
                 erf_f32::<false>(x)
             );
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx512_matches_scalar() {
+        use std::arch::x86_64::*;
+        if !std::is_x86_feature_detected!("avx512f") {
+            return;
+        }
+        #[target_feature(enable = "avx512f")]
+        unsafe fn exp_erf(x: &[f32; 16]) -> ([f32; 16], [f32; 16]) {
+            let (mut e, mut f) = ([0f32; 16], [0f32; 16]);
+            let x = _mm512_loadu_ps(x.as_ptr());
+            _mm512_storeu_ps(e.as_mut_ptr(), avx512::exp(x));
+            _mm512_storeu_ps(f.as_mut_ptr(), avx512::erf(x));
+            (e, f)
+        }
+        let edges = [
+            0.,
+            -0.,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            88.7,
+            88.8,
+        ];
+        let xs: Vec<f32> = sweep().chain(edges).collect();
+        for chunk in xs.chunks(16) {
+            let mut x = [0f32; 16];
+            x[..chunk.len()].copy_from_slice(chunk);
+            // SAFETY: the CPU has AVX-512F.
+            let (e, f) = unsafe { exp_erf(&x) };
+            for i in 0..16 {
+                let (x, e, f) = (x[i], e[i], f[i]);
+                assert!(ulps(e, exp_f32::<true>(x)) <= 1, "exp {x} {e}");
+                assert!(ulps(f, erf_f32::<true>(x)) <= 1, "erf {x} {f}");
+            }
         }
     }
 
