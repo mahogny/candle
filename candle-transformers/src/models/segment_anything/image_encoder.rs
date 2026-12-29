@@ -211,15 +211,17 @@ extern "C" __global__ void sam_add3_inplace_f32(
     unsigned long long elem_count,
     unsigned int kh,
     unsigned int kw) {
-    unsigned long long idx = blockIdx.x * (unsigned long long)blockDim.x + threadIdx.x;
-    if (idx >= elem_count) {
+    unsigned long long idx64 = blockIdx.x * (unsigned long long)blockDim.x + threadIdx.x;
+    if (idx64 >= elem_count) {
         return;
     }
 
-    unsigned int w = idx % kw;
-    unsigned int h = (idx / kw) % kh;
-    unsigned long long q_idx = idx / ((unsigned long long)kh * kw);
-    attn[idx] += rel_h[q_idx * kh + h] + rel_w[q_idx * kw + w];
+    // The launch configuration limits elem_count to 32 bits and 64-bit divisions are slow.
+    unsigned int idx = (unsigned int)idx64;
+    unsigned int row = idx / kw;
+    unsigned int w = idx - row * kw;
+    unsigned int q_idx = row / kh;
+    attn[idx] += rel_h[row] + rel_w[q_idx * kw + w];
 }
 "#;
 
@@ -227,6 +229,9 @@ extern "C" __global__ void sam_add3_inplace_f32(
         let expected_attn = b * q_h * q_w * k_h * k_w;
         let expected_rel_h = b * q_h * q_w * k_h;
         let expected_rel_w = b * q_h * q_w * k_w;
+        if expected_attn > u32::MAX as usize {
+            candle::bail!("add3-inplace supports at most 2^32 elements, got {expected_attn}")
+        }
         if l1.shape().elem_count() != expected_attn
             || l2.shape().elem_count() != expected_rel_h
             || l3.shape().elem_count() != expected_rel_w
@@ -293,6 +298,9 @@ struct Attention {
     num_heads: usize,
     scale: f64,
     rel_pos_hw: Option<(Tensor, Tensor)>,
+    // Indices into `rel_pos_hw` for the configured input size, which is by far the most common.
+    rel_pos_idx: Option<(Tensor, Tensor)>,
+    input_size: (usize, usize),
     span: tracing::Span,
     span_matmul: tracing::Span,
     span_rel_pos: tracing::Span,
@@ -323,12 +331,23 @@ impl Attention {
         } else {
             None
         };
+        let rel_pos_idx = if use_rel_pos {
+            let dev = vb.device();
+            Some((
+                rel_pos_index(input_size.0, input_size.0, dev)?,
+                rel_pos_index(input_size.1, input_size.1, dev)?,
+            ))
+        } else {
+            None
+        };
         Ok(Self {
             qkv,
             proj,
             num_heads,
             scale,
             rel_pos_hw,
+            rel_pos_idx,
+            input_size,
             span,
             span_matmul,
             span_rel_pos,
@@ -345,8 +364,17 @@ impl Attention {
     ) -> Result<Tensor> {
         match &self.rel_pos_hw {
             Some((rel_pos_h, rel_pos_w)) => {
-                let r_h = get_rel_pos(q_h, k_h, rel_pos_h)?;
-                let r_w = get_rel_pos(q_w, k_w, rel_pos_w)?;
+                let (idx_h, idx_w) = match &self.rel_pos_idx {
+                    Some((h, w)) if (q_h, q_w) == self.input_size && (k_h, k_w) == (q_h, q_w) => {
+                        (h.clone(), w.clone())
+                    }
+                    _ => (
+                        rel_pos_index(q_h, k_h, rel_pos_h.device())?,
+                        rel_pos_index(q_w, k_w, rel_pos_w.device())?,
+                    ),
+                };
+                let r_h = get_rel_pos(q_h, k_h, rel_pos_h, &idx_h)?;
+                let r_w = get_rel_pos(q_w, k_w, rel_pos_w, &idx_w)?;
                 let (b, _, dim) = q.dims3()?;
                 let r_q = q.reshape((b, q_h, q_w, dim))?;
                 // rel_h = torch.einsum("bhwc,hkc->bhwk", r_q, Rh)
@@ -382,29 +410,28 @@ impl Attention {
     }
 }
 
-fn get_rel_pos(q_size: usize, k_size: usize, rel_pos: &Tensor) -> Result<Tensor> {
+/// Flattened `(q_size, k_size)` indices into a relative position table.
+fn rel_pos_index(q_size: usize, k_size: usize, dev: &candle::Device) -> Result<Tensor> {
+    let q_scale = f64::max(1f64, k_size as f64 / q_size as f64);
+    let k_scale = f64::max(1f64, q_size as f64 / k_size as f64);
+    let index: Vec<u32> = (0..q_size)
+        .flat_map(|q| {
+            (0..k_size).map(move |k| {
+                (q as f64 * q_scale - k as f64 * k_scale + (k_size as f64 - 1.) * k_scale) as u32
+            })
+        })
+        .collect();
+    Tensor::from_vec(index, q_size * k_size, dev)
+}
+
+fn get_rel_pos(q_size: usize, k_size: usize, rel_pos: &Tensor, index: &Tensor) -> Result<Tensor> {
     let max_rel_dist = 2 * usize::max(q_size, k_size) - 1;
-    let dev = rel_pos.device();
-    let rel_pos_resized = if rel_pos.dim(0)? != max_rel_dist {
+    if rel_pos.dim(0)? != max_rel_dist {
         todo!("interpolation")
-    } else {
-        rel_pos
-    };
-    let q_coords = Tensor::arange(0u32, q_size as u32, dev)?
-        .reshape((q_size, 1))?
-        .to_dtype(DType::F32)?;
-    let k_coords = Tensor::arange(0u32, k_size as u32, dev)?
-        .reshape((1, k_size))?
-        .to_dtype(DType::F32)?;
-    let q_coords = (q_coords * f64::max(1f64, k_size as f64 / q_size as f64))?;
-    let k_coords = (k_coords * f64::max(1f64, q_size as f64 / k_size as f64))?;
-    let relative_coords = (q_coords.broadcast_sub(&k_coords)?
-        + (k_size as f64 - 1.) * f64::max(1f64, q_size as f64 / k_size as f64))?;
-    let (d1, d2) = relative_coords.dims2()?;
-    let relative_coords = relative_coords.to_dtype(DType::U32)?;
-    rel_pos_resized
-        .index_select(&relative_coords.reshape(d1 * d2)?, 0)?
-        .reshape((d1, d2, ()))
+    }
+    rel_pos
+        .index_select(index, 0)?
+        .reshape((q_size, k_size, ()))
 }
 
 impl Module for Attention {

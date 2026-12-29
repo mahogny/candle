@@ -2001,10 +2001,9 @@ impl Map2 for MatMul {
         } else {
             (b, m, n, k)
         };
-        for step in 0..b {
+        let run = |step: usize, dst_p: &mut [T], parallelism: Parallelism| {
             let lhs_p = &lhs[step * a_skip..];
             let rhs_p = &rhs[step * b_skip..];
-            let dst_p = &mut dst[step * c_skip..];
             unsafe {
                 gemm(
                     /* m: usize = */ m,
@@ -2027,6 +2026,23 @@ impl Map2 for MatMul {
                     /* conj_rhs: bool = */ false,
                     parallelism,
                 )
+            }
+        };
+        // Large batches (e.g. attention heads) scale better with one matrix per thread than with
+        // every matrix split across all threads.
+        const PARALLEL_BATCH_MIN_OPS: usize = 1 << 20;
+        let ops = b.saturating_mul(m).saturating_mul(n).saturating_mul(k);
+        if b > 1
+            && num_threads > 1
+            && 2 * b >= rayon::current_num_threads()
+            && ops >= PARALLEL_BATCH_MIN_OPS
+        {
+            dst.par_chunks_exact_mut(c_skip)
+                .enumerate()
+                .for_each(|(step, dst_p)| run(step, dst_p, Parallelism::None));
+        } else {
+            for step in 0..b {
+                run(step, &mut dst[step * c_skip..], parallelism);
             }
         }
         Ok(dst)

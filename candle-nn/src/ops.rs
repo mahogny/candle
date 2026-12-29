@@ -320,10 +320,24 @@ impl candle::CustomOp1 for SoftmaxLastDim {
             Ok((storage, Shape::from_dims(dims)))
         }
 
+        fn softmax_f32(src: &[f32], layout: &Layout) -> Result<(CpuStorage, Shape)> {
+            let src = match layout.contiguous_offsets() {
+                None => candle::bail!("input has to be contiguous"),
+                Some((o1, o2)) => &src[o1..o2],
+            };
+            let dims = layout.shape().dims();
+            let dim_m1 = dims[dims.len() - 1];
+            let mut dst = vec![0f32; src.len()];
+            src.par_chunks(dim_m1)
+                .zip(dst.par_chunks_mut(dim_m1))
+                .for_each(|(src, dst)| candle::cpu::vec_math::softmax_f32(src, dst));
+            Ok((CpuStorage::F32(dst), Shape::from_dims(dims)))
+        }
+
         match storage {
             CpuStorage::BF16(slice) => softmax::<half::bf16>(slice, layout),
             CpuStorage::F16(slice) => softmax::<half::f16>(slice, layout),
-            CpuStorage::F32(slice) => softmax::<f32>(slice, layout),
+            CpuStorage::F32(slice) => softmax_f32(slice, layout),
             CpuStorage::F64(slice) => softmax::<f64>(slice, layout),
             _ => candle::bail!("unsupported dtype for softmax {:?}", storage),
         }

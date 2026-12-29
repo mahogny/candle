@@ -66,8 +66,11 @@ pub fn gelu_erf_f32_inplace(values: &mut [f32]) {
             }
             return;
         }
-        for value in values {
-            *value = GeluErf::f32(*value);
+        let mut buf = [0f32; 1024];
+        for values in values.chunks_mut(buf.len()) {
+            let buf = &mut buf[..values.len()];
+            crate::cpu::vec_math::gelu_erf_f32(values, buf);
+            values.copy_from_slice(buf);
         }
     };
     if values.len() >= PARALLEL_THRESHOLD {
@@ -1155,14 +1158,10 @@ impl UnaryOpT for GeluErf {
                         }
                         return;
                     }
-                    for (&x, y) in xs.iter().zip(ys) {
-                        *y = (crate::cpu::erf::erf_f32(x * std::f32::consts::FRAC_1_SQRT_2) + 1.)
-                            * 0.5
-                            * x;
-                    }
+                    crate::cpu::vec_math::gelu_erf_f32(xs, ys);
                 });
         } else {
-            xs.iter().zip(ys).for_each(|(&x, y)| *y = Self::f32(x));
+            crate::cpu::vec_math::gelu_erf_f32(xs, ys);
         }
     }
     #[inline(always)]

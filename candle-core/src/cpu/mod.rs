@@ -2,6 +2,7 @@
 #![allow(clippy::needless_range_loop)]
 pub mod erf;
 pub mod kernels;
+pub mod vec_math;
 
 #[allow(unused)]
 trait Cpu {
