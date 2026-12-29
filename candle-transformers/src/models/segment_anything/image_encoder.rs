@@ -1,4 +1,4 @@
-use candle::{DType, IndexOp, Result, Tensor};
+use candle::{IndexOp, Result, Tensor};
 use candle_nn::{layer_norm, LayerNorm, Module, VarBuilder};
 use std::time::Instant;
 
