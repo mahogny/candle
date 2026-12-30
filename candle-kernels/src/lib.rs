@@ -6,6 +6,7 @@ mod ptx {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Id {
     Affine,
+    Attention,
     Binary,
     Cast,
     Conv,
@@ -18,8 +19,9 @@ pub enum Id {
     Unary,
 }
 
-pub const ALL_IDS: [Id; 11] = [
+pub const ALL_IDS: [Id; 12] = [
     Id::Affine,
+    Id::Attention,
     Id::Binary,
     Id::Cast,
     Id::Conv,
@@ -68,6 +70,7 @@ macro_rules! mdl {
 }
 
 mdl!(AFFINE, Affine);
+mdl!(ATTENTION, Attention);
 mdl!(BINARY, Binary);
 mdl!(CAST, Cast);
 mdl!(CONV, Conv);
